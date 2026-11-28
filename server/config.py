@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8765
     embedding_dim: int = 768
+    # Per-request read timeout and total retry budget for /api/embed. A cold
+    # load of the embed model while a big LLM holds the shared GPU took ~11-13 s
+    # (knowitall task 54cb08fe), so both sit well above that.
+    embed_timeout_s: float = 30.0
+    embed_budget_s: float = 45.0
     # When true, instrumented tools emit one structured timing line to stderr
     # per call (stage breakdown: embed / lance / kuzu + total + row counts).
     # Off by default; flip with KNOWITALL_PROFILE=1 to find the bottleneck.
