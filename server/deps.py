@@ -121,7 +121,10 @@ def build_state() -> AppState:
     # self-heals a table that fragmented or grew since the last boot.
     optimize_embeddings(embeddings)
 
-    http = httpx.AsyncClient(base_url=s.ollama_url, timeout=5.0)
+    http = httpx.AsyncClient(
+        base_url=s.ollama_url,
+        timeout=httpx.Timeout(s.embed_timeout_s, connect=5.0),
+    )
     return AppState(
         kuzu_db=kuzu_db, lance_db=lance_db, embeddings=embeddings, http=http
     )
@@ -187,21 +190,52 @@ def optimize_embeddings(table: "lancedb.table.Table") -> None:
               file=sys.stderr, flush=True)
 
 
+class EmbedError(RuntimeError):
+    """An embedding call failed; the message names the endpoint and the cause."""
+
+
+# Retry 5xx and transport errors (timeouts included): ollama answers slowly or
+# 500s while it evicts/reloads the embed model to make room for a big LLM on the
+# shared GPU. A 4xx (e.g. unknown model) is a config error and fails at once.
+_RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
+
+
 async def embed(http: httpx.AsyncClient, text: str) -> list[float]:
-    """One embedding call, with one retry on transport error."""
-    payload = {"model": config.settings.ollama_model, "input": text}
-    for attempt in range(2):
+    """One embedding, retried with backoff until `embed_budget_s` runs out."""
+    s = config.settings
+    payload = {"model": s.ollama_model, "input": text}
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    delay = 0.5
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             r = await http.post("/api/embed", json=payload)
-            r.raise_for_status()
-            data = r.json()
-            embeddings = data.get("embeddings") or [data.get("embedding")]
-            vec = embeddings[0]
-            if vec is None:
-                raise RuntimeError(f"Ollama returned no embedding: {data}")
-            return vec
-        except (httpx.TransportError, httpx.ReadTimeout):
-            if attempt == 1:
-                raise
-            await asyncio.sleep(0.2)
-    raise RuntimeError("unreachable")
+            if r.status_code < 400:
+                data = r.json()
+                vec = (data.get("embeddings") or [data.get("embedding")])[0]
+                if vec is None:
+                    raise EmbedError(
+                        f"embedding failed: ollama at {s.ollama_url} returned "
+                        f"no embedding for model {s.ollama_model}: {data}"
+                    )
+                return vec
+            cause = f"HTTP {r.status_code}: {r.text[:300]}"
+            retryable = r.status_code in _RETRYABLE_STATUS
+        except httpx.TransportError as exc:
+            # str() of an httpx timeout is often empty; the class name is the cause.
+            cause = f"{type(exc).__name__}: {exc}".rstrip(": ")
+            retryable = True
+        elapsed = loop.time() - start
+        if not retryable or elapsed + delay >= s.embed_budget_s:
+            hint = (
+                " (ollama may be loading the model while another one holds the GPU)"
+                if retryable else ""
+            )
+            raise EmbedError(
+                f"embedding failed after {attempt} attempt(s) in {elapsed:.1f}s: "
+                f"ollama at {s.ollama_url}, model {s.ollama_model}: {cause}{hint}"
+            )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 8.0)
