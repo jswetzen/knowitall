@@ -701,7 +701,7 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
 
         with profile("record") as p:
             with p.stage("embed"):
-                vec = await embed(state.http, body)
+                vec = await embed(state.http, body, state.http_fallback)
             if len(vec) != config.settings.embedding_dim:
                 raise RuntimeError(
                     f"embedding dim mismatch: got {len(vec)}, "
@@ -932,18 +932,21 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
         # Retracted nodes reject every edit except un-retracting (retract=
         # False) — addressable via get_memory either way, but not silently
         # editable while retracted.
-        retracted_check = conn.execute(
-            f"MATCH (n:{label} {{id: $id}}) RETURN n.retracted_at LIMIT 1",
-            {"id": id},
-        )
-        is_retracted = (
-            retracted_check.has_next() and retracted_check.get_next()[0] is not None
-        )
-        if is_retracted and retract is not False:
-            problems.append(
-                f"cannot amend retracted node {id} — pass retract=False in "
-                "this same call to un-retract it first, or a separate call."
+        def retracted_problem() -> str | None:
+            res = conn.execute(
+                f"MATCH (n:{label} {{id: $id}}) RETURN n.retracted_at LIMIT 1",
+                {"id": id},
             )
+            is_retracted = res.has_next() and res.get_next()[0] is not None
+            if is_retracted and retract is not False:
+                return (
+                    f"cannot amend retracted node {id} — pass retract=False in "
+                    "this same call to un-retract it first, or a separate call."
+                )
+            return None
+
+        if problem := retracted_problem():
+            problems.append(problem)
         if label == "Note" and body is not None and len(body) > SUMMARY_MAX_LEN:
             problems.append(
                 f"amended note body is {len(body)} chars but a Note "
@@ -954,6 +957,20 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
             )
         if problems:
             raise ValueError("; ".join(problems))
+
+        # Embed before any write: if it fails, the node and its search row
+        # must both be left as they were.
+        vec: list[float] | None = None
+        if body is not None:
+            vec = await embed(state.http, body, state.http_fallback)
+            if len(vec) != config.settings.embedding_dim:
+                raise RuntimeError(
+                    f"embedding dim mismatch: got {len(vec)}, "
+                    f"configured {config.settings.embedding_dim}"
+                )
+            # Another call may have retracted the node during the await.
+            if problem := retracted_problem():
+                raise ValueError(problem)
 
         now = _now()
         fields = _LIST_FIELDS[label]
@@ -983,12 +1000,6 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
                 state.embeddings.delete(f"id = '{id}'")
             except Exception:
                 pass
-            vec = await embed(state.http, body)
-            if len(vec) != config.settings.embedding_dim:
-                raise RuntimeError(
-                    f"embedding dim mismatch: got {len(vec)}, "
-                    f"configured {config.settings.embedding_dim}"
-                )
             # project_id is the optional ANCHORED_TO Project — re-derive.
             pid_res = conn.execute(
                 f"MATCH (n:{label} {{id: $id}})-[:ANCHORED_TO]->(p:Project) "
@@ -1187,7 +1198,7 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
             raise ValueError(f"since ({since}) is after until ({until})")
         with profile("query_memory") as p:
             with p.stage("embed"):
-                vec = await embed(state.http, query)
+                vec = await embed(state.http, query, state.http_fallback)
             return _query_memory_search(
                 state, p, vec, k, expand_hops, snippet_chars,
                 project_hint, anchor_hint, node_types, include_retracted,
