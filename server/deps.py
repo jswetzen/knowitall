@@ -239,6 +239,8 @@ async def _embed_retrying(
     """
     s = config.settings
     payload = {"model": s.ollama_model, "input": text}
+    # From the client: this serves the fallback too.
+    url = str(http.base_url).rstrip("/")
     loop = asyncio.get_running_loop()
     start = loop.time()
     delay = 0.5
@@ -254,7 +256,7 @@ async def _embed_retrying(
                 vec = (data.get("embeddings") or [data.get("embedding")])[0]
                 if vec is None:
                     raise EmbedError(
-                        f"embedding failed: ollama at {s.ollama_url} returned "
+                        f"embedding failed: ollama at {url} returned "
                         f"no embedding for model {s.ollama_model}: {data}"
                     )
                 return vec
@@ -267,7 +269,7 @@ async def _embed_retrying(
             connect = isinstance(exc, _CONNECT_ERRORS)
             if fail_fast and connect:
                 raise EmbedError(
-                    f"embedding failed: ollama at {s.ollama_url}, model "
+                    f"embedding failed: ollama at {url}, model "
                     f"{s.ollama_model}: {cause}",
                     connect=True,
                 ) from exc
@@ -280,7 +282,7 @@ async def _embed_retrying(
             )
             raise EmbedError(
                 f"embedding failed after {attempt} attempt(s) in {elapsed:.1f}s: "
-                f"ollama at {s.ollama_url}, model {s.ollama_model}: {cause}{hint}",
+                f"ollama at {url}, model {s.ollama_model}: {cause}{hint}",
                 status=status,
                 connect=connect,
             )

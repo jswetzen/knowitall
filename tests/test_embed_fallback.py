@@ -146,3 +146,11 @@ async def test_fallback_also_down_raises_and_logs(capsys):
     with pytest.raises(EmbedError):
         await embed(_client("primary", calls, up=False), "x", _client("fallback", calls, up=False))
     assert "fallback Ollama also failed" in capsys.readouterr().err
+
+
+async def test_errors_name_the_endpoint_that_failed(capsys):
+    calls: list[str] = []
+    with pytest.raises(EmbedError) as ei:
+        await embed(_client("primary", calls, up=False), "x", _client("fallback", calls, up=False))
+    assert "ollama at http://fallback," in str(ei.value)
+    assert "fallback Ollama also failed (embedding failed: ollama at http://fallback," in capsys.readouterr().err
