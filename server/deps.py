@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +42,8 @@ class AppState:
     lance_db: "lancedb.DBConnection"
     embeddings: "lancedb.table.Table"
     http: httpx.AsyncClient
+    # Client for config.ollama_fallback_url; None when no fallback is set.
+    http_fallback: httpx.AsyncClient | None = None
     # Inserts since the last optimize pass. record() bumps this and triggers
     # maintenance every config.maint_interval rows so the index/fragments
     # don't drift between restarts.
@@ -93,6 +96,8 @@ class AppState:
             except Exception:  # pragma: no cover - already logged in _run_optimize
                 pass
         await self.http.aclose()
+        if self.http_fallback is not None:
+            await self.http_fallback.aclose()
 
 
 def build_state() -> AppState:
@@ -121,12 +126,19 @@ def build_state() -> AppState:
     # self-heals a table that fragmented or grew since the last boot.
     optimize_embeddings(embeddings)
 
-    http = httpx.AsyncClient(
-        base_url=s.ollama_url,
-        timeout=httpx.Timeout(s.embed_timeout_s, connect=5.0),
+    timeout = httpx.Timeout(s.embed_timeout_s, connect=5.0)
+    http = httpx.AsyncClient(base_url=s.ollama_url, timeout=timeout)
+    http_fallback = (
+        httpx.AsyncClient(base_url=s.ollama_fallback_url, timeout=timeout)
+        if s.ollama_fallback_url
+        else None
     )
     return AppState(
-        kuzu_db=kuzu_db, lance_db=lance_db, embeddings=embeddings, http=http
+        kuzu_db=kuzu_db,
+        lance_db=lance_db,
+        embeddings=embeddings,
+        http=http,
+        http_fallback=http_fallback,
     )
 
 
@@ -191,7 +203,16 @@ def optimize_embeddings(table: "lancedb.table.Table") -> None:
 
 
 class EmbedError(RuntimeError):
-    """An embedding call failed; the message names the endpoint and the cause."""
+    """An embedding call failed; the message names the endpoint and the cause.
+
+    `status` is the HTTP status when the server answered; `connect` is set when
+    the connection was refused or timed out.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None, connect: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.connect = connect
 
 
 # Retry 5xx and transport errors (timeouts included): ollama answers slowly or
@@ -199,9 +220,23 @@ class EmbedError(RuntimeError):
 # shared GPU. A 4xx (e.g. unknown model) is a config error and fails at once.
 _RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
 
+_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
 
-async def embed(http: httpx.AsyncClient, text: str) -> list[float]:
-    """One embedding, retried with backoff until `embed_budget_s` runs out."""
+# Once the primary Ollama is unusable, go straight to the fallback for this long.
+# Off-network the primary may be unroutable, and paying its connect timeout on
+# every embed would make each write several seconds slower.
+_PRIMARY_COOLDOWN_S = 300.0
+_primary_down_until = 0.0
+
+
+async def _embed_retrying(
+    http: httpx.AsyncClient, text: str, *, fail_fast: bool = False
+) -> list[float]:
+    """One embedding, retried with backoff until `embed_budget_s` runs out.
+
+    fail_fast raises a connection refusal/timeout at once instead of retrying,
+    so a caller with a fallback can fail over without waiting out the budget.
+    """
     s = config.settings
     payload = {"model": s.ollama_model, "input": text}
     loop = asyncio.get_running_loop()
@@ -210,6 +245,8 @@ async def embed(http: httpx.AsyncClient, text: str) -> list[float]:
     attempt = 0
     while True:
         attempt += 1
+        status: int | None = None
+        connect = False
         try:
             r = await http.post("/api/embed", json=payload)
             if r.status_code < 400:
@@ -221,11 +258,19 @@ async def embed(http: httpx.AsyncClient, text: str) -> list[float]:
                         f"no embedding for model {s.ollama_model}: {data}"
                     )
                 return vec
+            status = r.status_code
             cause = f"HTTP {r.status_code}: {r.text[:300]}"
             retryable = r.status_code in _RETRYABLE_STATUS
         except httpx.TransportError as exc:
             # str() of an httpx timeout is often empty; the class name is the cause.
             cause = f"{type(exc).__name__}: {exc}".rstrip(": ")
+            connect = isinstance(exc, _CONNECT_ERRORS)
+            if fail_fast and connect:
+                raise EmbedError(
+                    f"embedding failed: ollama at {s.ollama_url}, model "
+                    f"{s.ollama_model}: {cause}",
+                    connect=True,
+                ) from exc
             retryable = True
         elapsed = loop.time() - start
         if not retryable or elapsed + delay >= s.embed_budget_s:
@@ -235,7 +280,74 @@ async def embed(http: httpx.AsyncClient, text: str) -> list[float]:
             )
             raise EmbedError(
                 f"embedding failed after {attempt} attempt(s) in {elapsed:.1f}s: "
-                f"ollama at {s.ollama_url}, model {s.ollama_model}: {cause}{hint}"
+                f"ollama at {s.ollama_url}, model {s.ollama_model}: {cause}{hint}",
+                status=status,
+                connect=connect,
             )
         await asyncio.sleep(delay)
         delay = min(delay * 2, 8.0)
+
+
+def _failover_reason(exc: EmbedError) -> str | None:
+    """Why the primary can't serve this request, or None if it should propagate.
+
+    A refused or timed-out connection, 403 (e.g. an access rule on a proxy in
+    front of Ollama) and 5xx that outlasted the retry budget all mean the primary
+    is not usable right now. A read timeout is deliberately excluded: it means
+    the primary is up but cold-loading the model, and loading it locally as well
+    is the CPU/RAM cost the remote Ollama exists to avoid. Other 4xx are
+    caller/config errors; failing over would just hide them.
+    """
+    if exc.connect:
+        return "connection failed"
+    if exc.status == 403 or (exc.status is not None and exc.status >= 500):
+        return f"HTTP {exc.status}"
+    return None
+
+
+async def embed(
+    http: httpx.AsyncClient, text: str, fallback: httpx.AsyncClient | None = None
+) -> list[float]:
+    """Embed via the primary Ollama, failing over to `fallback` if it's unusable.
+
+    See _failover_reason for which primary errors fail over. The primary is
+    then skipped for _PRIMARY_COOLDOWN_S so each write doesn't pay for it again.
+    """
+    global _primary_down_until
+    if fallback is None:
+        return await _embed_retrying(http, text)
+
+    if time.monotonic() < _primary_down_until:
+        try:
+            return await _embed_retrying(fallback, text, fail_fast=True)
+        except EmbedError as exc:
+            if exc.status is None and not exc.connect:
+                raise  # local model is just loading; don't hammer the primary
+            # Fallback is gone or rejecting this request (e.g. model not pulled
+            # there). Don't keep the primary sidelined for the rest of the cooldown.
+            _primary_down_until = 0.0
+            print(
+                f"knowitall.embed fallback Ollama failed ({exc}); retrying primary",
+                file=sys.stderr, flush=True,
+            )
+
+    try:
+        return await _embed_retrying(http, text, fail_fast=True)
+    except EmbedError as exc:
+        reason = _failover_reason(exc)
+        if reason is None:
+            raise
+        _primary_down_until = time.monotonic() + _PRIMARY_COOLDOWN_S
+        print(
+            f"knowitall.embed primary Ollama unusable ({reason}); "
+            f"using fallback for {_PRIMARY_COOLDOWN_S:.0f}s",
+            file=sys.stderr, flush=True,
+        )
+        try:
+            return await _embed_retrying(fallback, text, fail_fast=True)
+        except EmbedError as fb_exc:
+            print(
+                f"knowitall.embed fallback Ollama also failed ({fb_exc})",
+                file=sys.stderr, flush=True,
+            )
+            raise

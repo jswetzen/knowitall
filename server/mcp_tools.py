@@ -701,7 +701,7 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
 
         with profile("record") as p:
             with p.stage("embed"):
-                vec = await embed(state.http, body)
+                vec = await embed(state.http, body, state.http_fallback)
             if len(vec) != config.settings.embedding_dim:
                 raise RuntimeError(
                     f"embedding dim mismatch: got {len(vec)}, "
@@ -983,7 +983,7 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
                 state.embeddings.delete(f"id = '{id}'")
             except Exception:
                 pass
-            vec = await embed(state.http, body)
+            vec = await embed(state.http, body, state.http_fallback)
             if len(vec) != config.settings.embedding_dim:
                 raise RuntimeError(
                     f"embedding dim mismatch: got {len(vec)}, "
@@ -1187,7 +1187,7 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
             raise ValueError(f"since ({since}) is after until ({until})")
         with profile("query_memory") as p:
             with p.stage("embed"):
-                vec = await embed(state.http, query)
+                vec = await embed(state.http, query, state.http_fallback)
             return _query_memory_search(
                 state, p, vec, k, expand_hops, snippet_chars,
                 project_hint, anchor_hint, node_types, include_retracted,

@@ -9,6 +9,11 @@ class Settings(BaseSettings):
     token: str = "dev-insecure-token"
     ollama_url: str = "http://192.168.1.33:11434"
     ollama_model: str = "nomic-embed-text-v2-moe"
+    # Optional escape hatch, e.g. http://localhost:11434. When the primary
+    # ollama_url can't be connected to (off-network), embeds go here instead.
+    # Must serve the same ollama_model so vectors stay comparable. Unset means
+    # no fallback: the primary is the only Ollama used.
+    ollama_fallback_url: str | None = None
     data_dir: Path = Path("./data")
     host: str = "0.0.0.0"
     port: int = 8765
