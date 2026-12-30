@@ -1431,3 +1431,16 @@ async def test_efd_to_pfd_rename_via_supersedes(tools, fake_embed):
         {"nid": pfd["id"]},
     )
     assert rows == [[efd["id"]]]
+
+
+async def test_amend_body_leaves_memory_intact_when_embed_fails(tools, fake_embed):
+    fns, state = tools
+    out = await fns["record"](kind="fact", body="original body")
+    fake_embed.side_effect = RuntimeError("ollama down")
+
+    with pytest.raises(RuntimeError, match="ollama down"):
+        await fns["amend"](id=out["id"], body="replacement body")
+
+    rows = state.embeddings.search().where(f"id = '{out['id']}'").to_list()
+    assert [r["text"] for r in rows] == ["original body"]
+    assert (await fns["get_memory"](id=out["id"]))["body"] == "original body"

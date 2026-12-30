@@ -955,6 +955,17 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
         if problems:
             raise ValueError("; ".join(problems))
 
+        # Embed before any write: if it fails, the node and its search row
+        # must both be left as they were.
+        vec: list[float] | None = None
+        if body is not None:
+            vec = await embed(state.http, body, state.http_fallback)
+            if len(vec) != config.settings.embedding_dim:
+                raise RuntimeError(
+                    f"embedding dim mismatch: got {len(vec)}, "
+                    f"configured {config.settings.embedding_dim}"
+                )
+
         now = _now()
         fields = _LIST_FIELDS[label]
         body_field = fields["body_field"]
@@ -983,12 +994,6 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
                 state.embeddings.delete(f"id = '{id}'")
             except Exception:
                 pass
-            vec = await embed(state.http, body, state.http_fallback)
-            if len(vec) != config.settings.embedding_dim:
-                raise RuntimeError(
-                    f"embedding dim mismatch: got {len(vec)}, "
-                    f"configured {config.settings.embedding_dim}"
-                )
             # project_id is the optional ANCHORED_TO Project — re-derive.
             pid_res = conn.execute(
                 f"MATCH (n:{label} {{id: $id}})-[:ANCHORED_TO]->(p:Project) "
