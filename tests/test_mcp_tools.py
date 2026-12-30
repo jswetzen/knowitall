@@ -1444,3 +1444,19 @@ async def test_amend_body_leaves_memory_intact_when_embed_fails(tools, fake_embe
     rows = state.embeddings.search().where(f"id = '{out['id']}'").to_list()
     assert [r["text"] for r in rows] == ["original body"]
     assert (await fns["get_memory"](id=out["id"]))["body"] == "original body"
+
+
+async def test_amend_body_rejected_if_retracted_during_embed(tools, fake_embed):
+    fns, _ = tools
+    out = await fns["record"](kind="fact", body="original body")
+
+    async def retract_meanwhile(*_args):
+        await fns["amend"](id=out["id"], retract=True, reason="dup")
+        return fake_embed.return_value
+
+    fake_embed.side_effect = retract_meanwhile
+
+    with pytest.raises(ValueError, match="retracted"):
+        await fns["amend"](id=out["id"], body="replacement body")
+
+    assert (await fns["get_memory"](id=out["id"]))["body"] == "original body"

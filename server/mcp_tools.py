@@ -932,18 +932,21 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
         # Retracted nodes reject every edit except un-retracting (retract=
         # False) — addressable via get_memory either way, but not silently
         # editable while retracted.
-        retracted_check = conn.execute(
-            f"MATCH (n:{label} {{id: $id}}) RETURN n.retracted_at LIMIT 1",
-            {"id": id},
-        )
-        is_retracted = (
-            retracted_check.has_next() and retracted_check.get_next()[0] is not None
-        )
-        if is_retracted and retract is not False:
-            problems.append(
-                f"cannot amend retracted node {id} — pass retract=False in "
-                "this same call to un-retract it first, or a separate call."
+        def retracted_problem() -> str | None:
+            res = conn.execute(
+                f"MATCH (n:{label} {{id: $id}}) RETURN n.retracted_at LIMIT 1",
+                {"id": id},
             )
+            is_retracted = res.has_next() and res.get_next()[0] is not None
+            if is_retracted and retract is not False:
+                return (
+                    f"cannot amend retracted node {id} — pass retract=False in "
+                    "this same call to un-retract it first, or a separate call."
+                )
+            return None
+
+        if problem := retracted_problem():
+            problems.append(problem)
         if label == "Note" and body is not None and len(body) > SUMMARY_MAX_LEN:
             problems.append(
                 f"amended note body is {len(body)} chars but a Note "
@@ -965,6 +968,9 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
                     f"embedding dim mismatch: got {len(vec)}, "
                     f"configured {config.settings.embedding_dim}"
                 )
+            # Another call may have retracted the node during the await.
+            if problem := retracted_problem():
+                raise ValueError(problem)
 
         now = _now()
         fields = _LIST_FIELDS[label]
