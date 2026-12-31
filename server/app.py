@@ -6,8 +6,8 @@ from fastapi import FastAPI
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from server.auth import BearerTokenMiddleware, require_real_token
 from server import config
+from server.auth import BearerTokenMiddleware, require_real_token
 from server.cango import register_cango_tools
 from server.deps import build_state
 from server.mcp_prompts import register_prompts
