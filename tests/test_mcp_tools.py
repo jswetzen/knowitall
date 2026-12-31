@@ -504,6 +504,13 @@ async def test_cypher_rejects_mutations(tools):
         await fns["cypher"]("CREATE (:Project {id: 'x', name: 'evil'})")
 
 
+async def test_cypher_rejects_file_access(tools, tmp_path):
+    fns, _ = tools
+    for query in (f"EXPORT DATABASE '{tmp_path}/x'", f"IMPORT DATABASE '{tmp_path}/x'"):
+        with pytest.raises(ValueError):
+            await fns["cypher"](query)
+
+
 async def test_cypher_read_works(tools, fake_embed):
     fns, _ = tools
     await fns["record"](kind="note", body="hi", project_hint="hello-proj")
