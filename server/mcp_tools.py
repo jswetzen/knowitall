@@ -19,7 +19,7 @@ from server.deps import AppState, embed
 from server.profiling import profile
 
 MUTATING_PATTERN = re.compile(
-    r"\b(CREATE|MERGE|DELETE|SET|DROP|REMOVE|DETACH|COPY|ALTER|INSTALL|LOAD|ATTACH|CALL)\b",
+    r"\b(CREATE|MERGE|DELETE|SET|DROP|REMOVE|DETACH|COPY|ALTER|INSTALL|LOAD|ATTACH|CALL|EXPORT|IMPORT)\b",
     re.IGNORECASE,
 )
 
@@ -1325,7 +1325,7 @@ def register_tools(mcp: FastMCP, state: AppState) -> None:
         SUPERSEDES_MEMORY).
 
         Mutating keywords (CREATE/MERGE/DELETE/SET/DROP/REMOVE/DETACH/COPY/
-        ALTER/INSTALL/LOAD/ATTACH/CALL) are rejected. Writes go through
+        ALTER/INSTALL/LOAD/ATTACH/CALL/EXPORT/IMPORT) are rejected. Writes go through
         `record`, `amend` (also handles retract/un-retract), or
         `update_todo`.
 

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from server.auth import BearerTokenMiddleware
+from server.auth import BearerTokenMiddleware, require_real_token
 from server import config
 from server.cango import register_cango_tools
 from server.deps import build_state
@@ -15,6 +15,7 @@ from server.mcp_tools import register_tools
 
 
 def create_app() -> FastAPI:
+    require_real_token()
     state = build_state()
     # stateless_http=False: Claude Code expects the Mcp-Session-Id header flow.
     # streamable_http_path="/mcp": canonical endpoint with no trailing slash.
